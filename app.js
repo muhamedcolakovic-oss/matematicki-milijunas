@@ -1,4 +1,4 @@
-    let currentLanguage = 'bs';
+let currentLanguage = 'bs';
     let phoneTimer = null;
 	let viewers = 0;
     let adminLanguage = 'bs';
@@ -487,11 +487,15 @@ function loadTheme() {
   }
 }
     
-const VERSION = "1.0";
+// Verzija banke se računa AUTOMATSKI iz sadržaja questions.js.
+// Čim promijeniš pitanja u datoteci, svaki browser povuče novu bazu
+// (nema više ručnog mijenjanja VERSION broja).
+const FILE_BANK = window.questionBank;
+const FILE_BANK_HASH = FILE_BANK ? hashString(JSON.stringify(FILE_BANK)) : null;
 
-if (localStorage.getItem("qVersion") !== VERSION) {
-  localStorage.setItem("questionBank", JSON.stringify(window.questionBank));
-  localStorage.setItem("qVersion", VERSION);
+if (FILE_BANK && localStorage.getItem("qHash") !== FILE_BANK_HASH) {
+  localStorage.setItem("questionBank", JSON.stringify(FILE_BANK));
+  localStorage.setItem("qHash", FILE_BANK_HASH);
 }
 	
 function selectLanguage(lang) {
@@ -519,7 +523,17 @@ function resetQuestionBankFromFile() {
   localStorage.setItem("questionBank", JSON.stringify(window.questionBank));
 }
 
-window.questionBank = JSON.parse(localStorage.getItem("questionBank")) || {
+function loadStoredBank() {
+  try {
+    const stored = JSON.parse(localStorage.getItem("questionBank"));
+    if (stored && typeof stored === "object") return stored;
+  } catch (e) {
+    console.warn("Spremljena banka pitanja je oštećena, koristim questions.js", e);
+  }
+  return null;
+}
+
+window.questionBank = loadStoredBank() || FILE_BANK || {
   bs: {},
   en: {},
   gk: {},
@@ -647,7 +661,7 @@ function recordAdaptiveAnswer(question, isCorrect, responseTimeMs) {
   try {
     localStorage.setItem(
       ADAPTIVE_CONFIG.STORAGE_KEY,
-      JSON.stringify(history)
+      JSON.stringify(history.slice(-200))
     );
   } catch (error) {
     console.warn(
@@ -657,7 +671,8 @@ function recordAdaptiveAnswer(question, isCorrect, responseTimeMs) {
   }
 }
 function getAdaptiveRecommendation() {
-  const history = getAdaptiveHistory();
+  // Odluka se bazira na posljednjih 50 odgovora (ne na cijelom životnom prosjeku).
+  const history = getAdaptiveHistory().slice(-50);
 
   if (history.length === 0) {
     return {
@@ -778,14 +793,40 @@ function selectRandomQuestions() {
     });
   });
 
+  console.info('[Banka pitanja]', lang, {
+    easy: adaptiveQuestionPools.easy.length,
+    hard: adaptiveQuestionPools.hard.length,
+    hardest: adaptiveQuestionPools.hardest.length
+  });
+
   // Zadržavamo postojeći kviz od 15 pitanja, ali se svako pitanje bira
   // neposredno prije prikaza prema posljednjim rezultatima učenika.
   selectedQuestions = new Array(15);
 }
 
+// Težina raste kroz igru kao u pravom Milijunašu:
+// pitanja 1-5 lako, 6-10 srednje, 11-15 teško.
+// Adaptivni sistem to pomjera: slabiji učenik (uspješnost < 50%) dobije nivo lakše,
+// jak učenik (>= 80% i brz) nivo teže. Novi igrač (bez historije) ide po osnovnom rasporedu.
+// Za staro ponašanje (sva pitanja iste težine) postavi DIFFICULTY_RAMP = false.
+const DIFFICULTY_RAMP = true;
+
+function getTargetDifficulty(recommendation) {
+  if (!DIFFICULTY_RAMP) return recommendation.difficulty;
+  const tiers = ['easy', 'hard', 'hardest'];
+  const position = typeof currentQuestion === 'number' ? currentQuestion : 0;
+  const base = position < 5 ? 0 : position < 10 ? 1 : 2;
+  let shift = 0;
+  if (recommendation.totalAnswers > 0) {
+    if (recommendation.difficulty === 'easy') shift = -1;
+    else if (recommendation.difficulty === 'hardest') shift = 1;
+  }
+  return tiers[Math.max(0, Math.min(2, base + shift))];
+}
+
 function pickAdaptiveQuestion() {
   const recommendation = getAdaptiveRecommendation();
-  const preferred = recommendation.difficulty;
+  const preferred = getTargetDifficulty(recommendation);
   const fallbackOrder = preferred === 'easy'
     ? ['easy', 'hard', 'hardest']
     : preferred === 'hard'
@@ -1035,8 +1076,8 @@ setTimeout(createConfetti, 600);
         answers: q.answers,
         correct: q.correct,
         selected: selectedAnswer,
-        explanation: q.explanation || 'No explanation available.',
-        commonMistake: q.commonMistake || 'No common mistake info.'
+        explanation: q.explanation || '',
+        commonMistake: q.commonMistake || ''
       };
 
       setTimeout(() => {
@@ -1113,6 +1154,11 @@ setTimeout(createConfetti, 600);
           document.getElementById('correctAnswerDisplay').textContent = `${wrongQuestionData.correct}: ${wrongQuestionData.answers[wrongQuestionData.correct]}`;
           document.getElementById('explanationText').textContent = wrongQuestionData.explanation;
           document.getElementById('commonMistakeText').textContent = wrongQuestionData.commonMistake;
+          // Kartice objašnjenja se prikazuju samo ako pitanje ima taj tekst
+          document.getElementById('explanationText').parentElement.style.display =
+            wrongQuestionData.explanation ? '' : 'none';
+          document.getElementById('commonMistakeText').parentElement.style.display =
+            wrongQuestionData.commonMistake ? '' : 'none';
           
           // Update labels
           document.getElementById('explanationTitle').textContent = t.explanation;
@@ -1677,11 +1723,27 @@ document.addEventListener('click', () => {
       document.getElementById('adminLoginModal').classList.add('hidden');
     }
 
-    function adminLogin() {
+    // Podaci za prijavu više nisu u čistom tekstu (samo SHA-256 otisak).
+    // Napomena: ovo je zaštita "na klijentu" i služi samo da se panel ne otvori slučajno;
+    // admin izmjene ionako utiču samo na browser u kojem su napravljene.
+    const ADMIN_HASH = '279cfcc3398ea98f1868bc408b00778f547485a992f0f11c14e9252ba647a1e4';
+
+    async function sha256Hex(text) {
+      const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+      return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    async function adminLogin() {
       const username = document.getElementById('adminUsername').value;
       const password = document.getElementById('adminPassword').value;
-      
-      if (username === 'profesor' && password === '041123') {
+      let ok = false;
+      try {
+        ok = (await sha256Hex(username + ':' + password)) === ADMIN_HASH;
+      } catch (e) {
+        console.warn('Prijava zahtijeva siguran kontekst (https ili localhost).', e);
+      }
+
+      if (ok) {
         document.getElementById('adminLoginModal').classList.add('hidden');
         document.getElementById('languageScreen').classList.add('hidden');
         document.getElementById('adminPanel').classList.remove('hidden');
@@ -2470,3 +2532,9 @@ document
     });
 
 });
+
+// Admin dugme se vidi samo kad otvoriš stranicu s ?admin=1 na kraju adrese
+if (new URLSearchParams(window.location.search).has('admin')) {
+  const adminBtn = document.getElementById('adminBtn');
+  if (adminBtn) adminBtn.style.display = '';
+}
